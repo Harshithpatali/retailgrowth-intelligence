@@ -1,20 +1,29 @@
 """FastAPI read-only analytics API for RetailGrowth Intelligence."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import threading
+import time
+from collections import defaultdict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from retailgrowth.data.storage import download_analytics
 
 logger = logging.getLogger("retailgrowth.api")
+HYDRATION: dict[str, Any] = {"status": "not_started", "started_at": None, "completed_at": None, "error": None}
+_METRICS_LOCK = threading.Lock()
+_METRICS: dict[str, Any] = {"requests": 0, "errors": 0, "total_latency_ms": 0.0, "routes": defaultdict(dict)}
+_JSON_CACHE: dict[str, tuple[int, Any]] = {}
+_FRAME_CACHE: dict[str, tuple[int, pd.DataFrame]] = {}
 DATA_ROOT = Path(os.getenv("RETAILGROWTH_DATA_ROOT", ".")).resolve()
 REQUIRED_OUTPUTS = (
     "reports/eda/eda_summary.json",
@@ -42,7 +51,13 @@ def _json(relative: str, required: bool = False) -> dict[str, Any] | None:
             raise HTTPException(status_code=503, detail=f"Analytics output not available: {relative}")
         return {"status": "not_available", "message": f"Analytics output not available: {relative}"}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        stamp = path.stat().st_mtime_ns
+        cached = _JSON_CACHE.get(str(path))
+        if cached and cached[0] == stamp:
+            return cached[1]
+        value = json.loads(path.read_text(encoding="utf-8"))
+        _JSON_CACHE[str(path)] = (stamp, value)
+        return value
     except (OSError, json.JSONDecodeError) as exc:
         if required:
             raise HTTPException(status_code=503, detail=f"Analytics output unreadable: {relative}") from exc
@@ -56,7 +71,13 @@ def _frame(relative: str, required: bool = False) -> pd.DataFrame:
             raise HTTPException(status_code=503, detail=f"Analytics output not available: {relative}")
         return pd.DataFrame()
     try:
-        return pd.read_parquet(path) if path.suffix == ".parquet" else pd.read_csv(path)
+        stamp = path.stat().st_mtime_ns
+        cached = _FRAME_CACHE.get(str(path))
+        if cached and cached[0] == stamp:
+            return cached[1].copy()
+        frame = pd.read_parquet(path) if path.suffix == ".parquet" else pd.read_csv(path)
+        _FRAME_CACHE[str(path)] = (stamp, frame)
+        return frame.copy()
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Analytics output unreadable: {relative}") from exc
 
@@ -69,17 +90,25 @@ def _records(frame: pd.DataFrame) -> list[dict[str, Any]]:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Hydrate persisted analytics before serving requests when configured."""
+    """Serve liveness immediately and hydrate persisted analytics in a worker."""
     enabled = os.getenv("HF_S3_SYNC_ON_STARTUP", "true").strip().lower() in {"1", "true", "yes"}
     if enabled:
-        try:
-            result = download_analytics(DATA_ROOT)
-            logger.info("Analytics hydration completed: %s", result)
-        except Exception:
-            # Keep liveness available so Render does not restart-loop on a
-            # temporary bucket outage. /ready will report missing outputs.
-            logger.exception("Analytics hydration failed; service will remain live but not ready")
+        HYDRATION.update(status="starting", started_at=time.time(), completed_at=None, error=None)
+        asyncio.create_task(asyncio.to_thread(_hydrate_storage))
+    else:
+        HYDRATION.update(status="disabled", started_at=None, completed_at=None, error=None)
     yield
+
+
+def _hydrate_storage() -> None:
+    HYDRATION.update(status="hydrating")
+    try:
+        result = download_analytics(DATA_ROOT)
+        HYDRATION.update(status="ready", completed_at=time.time(), error=None)
+        logger.info("Analytics hydration completed: %s", result)
+    except Exception as exc:
+        HYDRATION.update(status="failed", completed_at=time.time(), error=type(exc).__name__)
+        logger.exception("Analytics hydration failed; service remains live but not ready")
 
 
 app = FastAPI(
@@ -115,11 +144,51 @@ def readiness() -> dict[str, Any]:
     manifest = _json("reports/hf_analytics_manifest.json") or {}
     files = manifest.get("files", [])
     return {
-        "status": "ready" if not missing and files else "not_ready",
+        "status": "ready" if not missing and files and HYDRATION["status"] in {"ready", "disabled"} else "not_ready",
+        "hydration": dict(HYDRATION),
         "missing_outputs": missing,
         "storage": "huggingface" if files and not missing else "local_or_unverified",
         "analytics_files": len(files),
     }
+
+
+@app.middleware("http")
+async def observe_requests(request: Request, call_next):
+    started = time.perf_counter()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        elapsed = (time.perf_counter() - started) * 1000
+        route = request.url.path
+        with _METRICS_LOCK:
+            _METRICS["requests"] += 1
+            _METRICS["errors"] += int(status_code >= 500)
+            _METRICS["total_latency_ms"] += elapsed
+            entry = _METRICS["routes"].setdefault(route, {"requests": 0, "errors": 0, "total_latency_ms": 0.0})
+            entry["requests"] += 1
+            entry["errors"] += int(status_code >= 500)
+            entry["total_latency_ms"] += elapsed
+        logger.info("request method=%s path=%s status=%s duration_ms=%.1f", request.method, route, status_code, elapsed)
+
+
+@app.get("/metrics")
+def metrics() -> dict[str, Any]:
+    """Expose process-local request metrics; counters reset on instance restart."""
+    with _METRICS_LOCK:
+        routes = {}
+        for path, values in _METRICS["routes"].items():
+            routes[path] = {**values, "average_latency_ms": round(values["total_latency_ms"] / values["requests"], 2)}
+        return {
+            "status": "ok",
+            "hydration": dict(HYDRATION),
+            "requests": _METRICS["requests"],
+            "errors": _METRICS["errors"],
+            "average_latency_ms": round(_METRICS["total_latency_ms"] / _METRICS["requests"], 2) if _METRICS["requests"] else 0.0,
+            "routes": routes,
+        }
 
 
 @app.get("/api/v1/overview")
