@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -14,12 +16,26 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 API_URL = os.getenv("RETAILGROWTH_API_URL", "https://retailgrowth-intelligence-fastapi.onrender.com").rstrip("/")
-TIMEOUT = 20
+TIMEOUT = (5, 45)
+RETRY = Retry(
+    total=2,
+    connect=2,
+    read=1,
+    status=2,
+    backoff_factor=0.8,
+    status_forcelist=(429, 502, 503, 504),
+    allowed_methods=frozenset({"GET"}),
+    respect_retry_after_header=True,
+)
+SESSION = requests.Session()
+SESSION.mount("https://", HTTPAdapter(max_retries=RETRY))
+SESSION.mount("http://", HTTPAdapter(max_retries=RETRY))
 
 
 @st.cache_data(ttl=120, show_spinner=False)
 def api_get(path: str, params: dict | None = None):
-    response = requests.get(f"{API_URL}{path}", params=params, timeout=TIMEOUT)
+    """Fetch dashboard data with bounded timeouts and safe GET-only retries."""
+    response = SESSION.get(f"{API_URL}{path}", params=params, timeout=TIMEOUT)
     response.raise_for_status()
     return response.json()
 
