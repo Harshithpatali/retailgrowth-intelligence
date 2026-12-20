@@ -75,3 +75,21 @@ def test_api_refuses_paths_outside_data_root(tmp_path, monkeypatch):
         assert exc.status_code == 400
     else:
         raise AssertionError("Path traversal should be rejected.")
+
+
+def test_metrics_exposes_request_counts_and_route_latency(tmp_path, monkeypatch):
+    with client_at(tmp_path, monkeypatch) as client:
+        client.get("/health")
+        response = client.get("/metrics")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["requests"] >= 1
+        assert "/health" in payload["routes"]
+        assert payload["routes"]["/health"]["average_latency_ms"] >= 0
+        assert payload["hydration"]["status"] == "disabled"
+
+
+def test_liveness_does_not_require_analytics_files(tmp_path, monkeypatch):
+    with client_at(tmp_path, monkeypatch) as client:
+        assert client.get("/health").status_code == 200
+        assert client.get("/ready").json()["status"] == "not_ready"
