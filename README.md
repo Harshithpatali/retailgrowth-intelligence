@@ -75,6 +75,45 @@ GitHub Actions runs tests and the complete analytics pipeline on relevant pushes
 Chen, D. (2012). *Online Retail II*. UCI Machine Learning Repository. https://doi.org/10.24432/C5CG6D. CC BY 4.0.
 
 
+
+## Production deployment and reliability
+
+### Service topology
+
+`app/streamlit_app.py` is the Streamlit presentation layer. It calls the read-only FastAPI service in `src/retailgrowth/api.py`. The API hydrates generated analytics from the Hugging Face S3-compatible bucket configured with the `HF_S3_*` environment variables. GitHub Actions runs the analytics pipeline, validates outputs, verifies bucket upload/download, and stores reproducible run outputs as workflow artifacts.
+
+### Render configuration
+
+The repository's `render.yaml` defines the FastAPI web service. Configure these secrets in the Render service environment (never in source control):
+
+- `HF_S3_ENDPOINT_URL`
+- `HF_S3_ACCESS_KEY_ID`
+- `HF_S3_SECRET_ACCESS_KEY`
+
+Confirm `HF_S3_BUCKET`, `HF_S3_REGION`, and `HF_S3_ANALYTICS_PREFIX` match the bucket and prefix used by the successful analytics workflow. Keep `HF_S3_SYNC_ON_STARTUP=true` when the service should hydrate persisted data at startup.
+
+### Production verification
+
+After each deployment, check:
+
+1. `/health` — process liveness only; HTTP 200 does not guarantee analytics are available.
+2. `/ready` — required analytics files and storage manifest are present.
+3. `/docs` — inspect the published API contract.
+4. The dashboard pages — confirm each page loads its corresponding API data.
+5. Render application logs — inspect hydration failures, HTTP 5xx responses, and slow request durations.
+
+A Render free instance can sleep while idle and has limited CPU/memory. The first request after inactivity can therefore be slower than subsequent requests. Do not treat a successful health check as proof that every analytics endpoint is healthy.
+
+### Reliability checklist
+
+- Keep liveness checks independent of remote object-storage availability so a temporary bucket outage does not cause restart loops.
+- Make readiness depend on completed hydration and the required analytics files.
+- Cache parsed analytics files by modification time to avoid repeatedly parsing large CSV and Parquet files.
+- Record request counts, error counts, and per-route latency; use an external uptime monitor for alerts because process-local counters reset on restarts.
+- Use bounded HTTP timeouts and a small retry policy in the Streamlit client for transient connection failures. Do not retry non-retryable 4xx responses.
+- Verify the complete dashboard against the deployed API after every release.
+
+
 ## Application architecture
 
 RetailGrowth Intelligence includes a read-only FastAPI backend (`src/retailgrowth/api.py`) and a Streamlit dashboard (`app/streamlit_app.py`). See [the production runbook](docs/PRODUCTION_RUNBOOK.md) for local startup and deployment configuration. The API exposes health/readiness checks, overview, trends, customer search, retention, CLV diagnostics, model evaluation and monitoring. It serves generated outputs and does not retrain models on API requests.
