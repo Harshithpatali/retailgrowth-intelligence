@@ -76,7 +76,7 @@ Set the following environment variables in the Render service's Environment tab:
 | `HF_S3_SYNC_ON_STARTUP` | `true` |
 | `CORS_ORIGINS` | Your Streamlit app origin, or `*` during initial API smoke testing |
 
-Keep all credential values in Render environment variables. Do not commit them, paste them into chat, or put them in Streamlit Community Cloud secrets. Use bucket credentials with list/read-object access to the analytics prefix. The API only downloads objects; it does not need bucket write permission. No `HF_TOKEN` or Django settings are required.
+Keep all credential values in Render environment variables. Do not commit them, paste them into chat, or put them in Streamlit Community Cloud secrets. Use bucket credentials with list/read-object access to the analytics prefix. The API only downloads objects; it does not need bucket write permission. No HF access token is required for the runtime storage connection.
 
 The Streamlit Community Cloud app only needs `RETAILGROWTH_API_URL`, set to the public Render service URL.
 
