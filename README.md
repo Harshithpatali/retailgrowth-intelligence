@@ -80,6 +80,19 @@ Six 90-day-spaced snapshots yield up to five test origins. A training row is adm
 
 **Uncertainty:** mean / SD / descriptive 95% Student-t interval across temporal origins (origins may be dependent).
 
+### Latest reproducible benchmark run
+
+<small>Full pipeline execution: 21 December 2026 · five temporal test origins · UCI Online Retail II snapshot.</small>
+
+| Model | Average precision | ROC-AUC | Brier | Brier skill | ECE | AP lift |
+|---|---:|---:|---:|---:|---:|---:|
+| Logistic regression | 0.7273 | 0.7828 | 0.1975 | 0.1983 | 0.1182 | 1.9144× |
+| HistGradientBoosting | 0.7228 | 0.7737 | 0.2027 | 0.1780 | 0.1178 | 1.9024× |
+| LightGBM | 0.7276 | 0.7773 | 0.1998 | 0.1894 | 0.1134 | 1.9157× |
+| XGBoost | 0.7297 | 0.7808 | 0.1984 | 0.1950 | 0.1147 | 1.9213× |
+
+XGBoost had the highest observed AP in this run (0.7297), narrowly ahead of logistic regression (0.7273). Temporal-origin intervals overlap, so this is not evidence of a statistically meaningful winner. The workflow artifact contains fold-level metrics and uncertainty intervals. These historical-dataset results are not a guarantee of future production performance.
+
 ## 7. Conformal prediction intervals (sets)
 
 Split (inductive) conformal prediction supplies **finite-sample, distribution-free marginal coverage** for prediction sets.
