@@ -69,6 +69,19 @@ Reported metrics include:
 
 The recency-only baseline is a ranking heuristic and is deliberately not reported as a calibrated probability model. Do not compare its Brier score or ECE with probability models.
 
+### Latest reproducible benchmark run
+
+<small>Full pipeline execution: 21 December 2026 · five temporal test origins · UCI Online Retail II snapshot.</small>
+
+| Model | Average precision | ROC-AUC | Brier | Brier skill | ECE | AP lift |
+|---|---:|---:|---:|---:|---:|---:|
+| Logistic regression | 0.7273 | 0.7828 | 0.1975 | 0.1983 | 0.1182 | 1.9144× |
+| HistGradientBoosting | 0.7228 | 0.7737 | 0.2027 | 0.1780 | 0.1178 | 1.9024× |
+| LightGBM | 0.7276 | 0.7773 | 0.1998 | 0.1894 | 0.1134 | 1.9157× |
+| XGBoost | 0.7297 | 0.7808 | 0.1984 | 0.1950 | 0.1147 | 1.9213× |
+
+The highest observed average precision in this run was XGBoost (0.7297), narrowly ahead of logistic regression (0.7273). Treat this as a descriptive comparison, not evidence of a statistically meaningful winner; temporal-origin intervals overlap. The generated workflow artifact contains the fold-level metrics and uncertainty intervals. These historical-dataset results are not a guarantee of future production performance.
+
 ### Model and business safeguards
 
 - Class weighting is not used in the probability benchmarks because it can distort estimated probabilities.
