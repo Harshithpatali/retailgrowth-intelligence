@@ -12,6 +12,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.dummy import DummyClassifier
 from sklearn.inspection import permutation_importance
 from retailgrowth.features.customer import MODEL_FEATURE_EXCLUSIONS
 
@@ -24,7 +25,7 @@ def _json(path: Path, value: dict) -> None:
 def _metric_uncertainty(folds: list[dict], section: str = "models") -> dict:
     """Summarise metrics across temporal origins with a t interval for the mean."""
     from scipy.stats import t as student_t
-    metric_names = ("average_precision", "roc_auc", "brier_score")
+    metric_names = ("average_precision", "roc_auc", "brier_score", "brier_skill_vs_prevalence", "expected_calibration_error", "average_precision_lift_vs_prevalence")
     names = sorted({name for fold in folds for name, value in fold.get(section, {}).items()
                     if isinstance(value, dict)})
     summary = {}
@@ -45,10 +46,49 @@ def _metric_uncertainty(folds: list[dict], section: str = "models") -> dict:
                 "mean_across_origins": mean,
                 "std_across_origins": float(np.std(values, ddof=1)) if len(values) > 1 else 0.0,
                 "origins": len(values),
-                "mean_95pct_t_interval": ([max(0.0, mean-margin), min(1.0, mean+margin)]
-                                           if margin is not None else None)
+                "mean_95pct_t_interval": (
+                    ([mean-margin, mean+margin] if metric == "brier_skill_vs_prevalence"
+                     else [max(0.0, mean-margin), mean+margin]
+                     if metric == "average_precision_lift_vs_prevalence"
+                     else [max(0.0, mean-margin), min(1.0, mean+margin)])
+                    if margin is not None else None)
             }
     return summary
+
+
+def _probability_diagnostics(y_true, probabilities, reference_prevalence: float | None = None) -> dict:
+    """Return proper-score, prevalence-skill and reliability diagnostics."""
+    y = np.asarray(y_true, dtype=int)
+    p = np.clip(np.asarray(probabilities, dtype=float), 0.0, 1.0)
+    if len(y) == 0 or len(y) != len(p) or not np.isfinite(p).all():
+        raise ValueError("Probability diagnostics require aligned, finite, non-empty inputs.")
+    prevalence = float(y.mean())
+    reference = prevalence if reference_prevalence is None else float(reference_prevalence)
+    reference = float(np.clip(reference, 0.0, 1.0))
+    score = float(brier_score_loss(y, p))
+    baseline = float(brier_score_loss(y, np.full(len(y), reference)))
+    skill = 1.0 - score / baseline if baseline > 0 else None
+    ap = float(average_precision_score(y, p))
+    edges = np.linspace(0.0, 1.0, 11)
+    bin_ids = np.minimum(np.digitize(p, edges[1:-1]), 9)
+    bins, ece = [], 0.0
+    for idx in range(10):
+        mask = bin_ids == idx
+        if mask.any():
+            confidence, observed, weight = float(p[mask].mean()), float(y[mask].mean()), float(mask.mean())
+            ece += weight * abs(observed - confidence)
+            bins.append({"bin_lower": float(edges[idx]), "bin_upper": float(edges[idx + 1]),
+                         "count": int(mask.sum()), "mean_predicted": confidence, "observed_rate": observed})
+    return {
+        "average_precision": ap,
+        "roc_auc": float(roc_auc_score(y, p)) if np.unique(y).size > 1 else None,
+        "brier_score": score, "brier_prevalence_baseline": baseline,
+        "brier_reference_prevalence": reference,
+        "brier_skill_vs_prevalence": float(skill) if skill is not None else None,
+        "test_prevalence": prevalence,
+        "average_precision_lift_vs_prevalence": float(ap / prevalence) if prevalence > 0 else None,
+        "expected_calibration_error": float(ece), "calibration_bins": bins,
+    }
 
 def rolling_backtest(snapshot: pd.DataFrame, output_dir: Path) -> dict:
     """Use only matured training labels at each test cutoff; one independent report per origin."""
@@ -69,19 +109,28 @@ def rolling_backtest(snapshot: pd.DataFrame, output_dir: Path) -> dict:
         Xtr, Xte = train[features], test[features]
         ytr, yte = train.repeat_purchase_90d.astype(int), test.repeat_purchase_90d.astype(int)
         models = {"logistic_regression": make_pipeline(SimpleImputer(strategy="median"),
-            StandardScaler(), LogisticRegression(max_iter=2000, class_weight="balanced", random_state=42)),
+            StandardScaler(), LogisticRegression(max_iter=2000, random_state=42)),
             "hist_gradient_boosting": make_pipeline(SimpleImputer(strategy="median"),
             HistGradientBoostingClassifier(max_iter=150, learning_rate=.06, l2_regularization=2,
                                             random_state=42))}
         result = {"test_cutoff": str(cutoff), "train_rows": len(train), "test_rows": len(test),
                   "features": features, "models": {}}
+        reference_prevalence = float(ytr.mean())
         for name, model in models.items():
             model.fit(Xtr, ytr)
             p = model.predict_proba(Xte)[:, 1]
-            result["models"][name] = {"average_precision": float(average_precision_score(yte, p)),
-                "roc_auc": float(roc_auc_score(yte, p)) if yte.nunique() > 1 else None,
-                "brier_score": float(brier_score_loss(yte, p)),
-                "prevalence": float(yte.mean())}
+            result["models"][name] = _probability_diagnostics(yte, p, reference_prevalence)
+        prior = DummyClassifier(strategy="prior").fit(Xtr, ytr)
+        result["models"]["prevalence_dummy"] = _probability_diagnostics(
+            yte, prior.predict_proba(Xte)[:, 1], reference_prevalence)
+        recency_score = -pd.to_numeric(Xte["recency_days"], errors="coerce").fillna(
+            pd.to_numeric(Xtr["recency_days"], errors="coerce").median()).to_numpy()
+        recency_ap = float(average_precision_score(yte, recency_score))
+        result["models"]["recency_only_ranking"] = {
+            "average_precision": recency_ap,
+            "roc_auc": float(roc_auc_score(yte, recency_score)) if yte.nunique() > 1 else None,
+            "calibration_status": "not_a_probability_model", "test_prevalence": float(yte.mean()),
+            "average_precision_lift_vs_prevalence": recency_ap / float(yte.mean()) if yte.mean() > 0 else None}
         reports.append(result)
     valid_folds = [r for r in reports if r.get("models")]
     summary = {"method": "rolling-origin; training rows admitted only when their full 90-day label horizon matured by test cutoff",

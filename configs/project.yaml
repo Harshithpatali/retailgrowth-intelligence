@@ -1,6 +1,6 @@
 project:
   name: RetailGrowth Intelligence
-  version: 0.1.0
+  version: 0.2.0
 data:
   source: UCI Online Retail II
   raw_dir: data/raw

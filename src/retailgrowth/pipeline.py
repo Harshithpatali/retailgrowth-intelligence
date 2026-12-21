@@ -9,6 +9,7 @@ from retailgrowth.analytics.eda import run_eda
 from retailgrowth.analytics.segmentation import segment_customers, segment_profiles
 from retailgrowth.analytics.advanced import (clv_analysis, churn_survival, cohort_analysis, monitoring, rolling_backtest)
 from retailgrowth.analytics.boosted_models import run_boosted_benchmarks
+from retailgrowth.reporting import write_results
 from retailgrowth.config import INTERIM_DATA_DIR, PROCESSED_DATA_DIR, RAW_DATA_DIR
 from retailgrowth.data.preprocessing import clean_transactions
 from retailgrowth.data.source import download_source
@@ -52,6 +53,7 @@ def run_pipeline(source_path: Path | None = None) -> dict:
     cohorts = cohort_analysis(clean, reports)
     (reports / "cohort_summary.json").write_text(json.dumps(cohorts, indent=2))
     monitor = monitoring(clean, snapshot, reports)
+    write_results(reports, evaluation, rolling, boosted, clv, survival, cohorts, monitor)
     return {"quality": audit, "eda": eda, "evaluation": evaluation,
             "rolling_backtest": rolling, "boosted_models": boosted, "clv": clv, "survival": survival,
             "cohorts": cohorts, "monitoring": monitor}

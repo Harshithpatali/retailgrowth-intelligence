@@ -86,6 +86,9 @@ def metric_summary_frame(summary: dict) -> pd.DataFrame:
                 row[f"{metric} folds"] = values["origins"]
             elif "folds" in values:
                 row[f"{metric} folds"] = values["folds"]
+            interval = values.get("mean_95pct_t_interval")
+            if interval:
+                row[f"{metric} 95% t interval"] = f"[{interval[0]:.4f}, {interval[1]:.4f}]"
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -110,10 +113,14 @@ def render_temporal_report(report: dict, heading: str) -> None:
                 "Model": model,
                 "Train rows": fold.get("train_rows"),
                 "Test rows": fold.get("test_rows"),
-                "Prevalence": metrics.get("prevalence", fold.get("test_prevalence")),
+                "Test prevalence": metrics.get("test_prevalence", metrics.get("prevalence", fold.get("test_prevalence"))),
                 "Average precision": metrics.get("average_precision"),
+                "AP lift vs prevalence": metrics.get("average_precision_lift_vs_prevalence"),
                 "ROC-AUC": metrics.get("roc_auc"),
                 "Brier score": metrics.get("brier_score"),
+                "Brier skill vs prevalence": metrics.get("brier_skill_vs_prevalence"),
+                "Expected calibration error": metrics.get("expected_calibration_error"),
+                "Calibration": metrics.get("calibration_status", "probability model"),
             })
     if fold_rows:
         st.markdown("**Fold-by-fold results**")
@@ -298,7 +305,7 @@ elif page == "Models & monitoring":
             with st.expander("Full model-validation diagnostics"):
                 render_structured(validation)
         else:
-            st.info("The enhanced validation report will appear after the latest analytics pipeline finishes and syncs its outputs.")
+            st.info("This release reports fold-level baselines and calibration metrics above; a separate paired model-selection report is not generated.")
     except Exception as exc:
         st.warning(f"Model reports unavailable: {exc}")
 
