@@ -49,6 +49,7 @@ def test_validation_pipeline_writes_json_and_markdown(tmp_path):
 
     assert len([f for f in report["folds"] if "metrics" in f]) == 2
     assert "prevalence_baseline" in report["summary_across_origins"]
+    assert "brier_skill_vs_prevalence" in report["summary_across_origins"]["logistic_regression"]
     assert "recency_baseline" in report["summary_across_origins"]
     assert report["model_selection"]["status"] in {
         "eligible_for_review_not_automatic_promotion", "no_model_passed_gates"

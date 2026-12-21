@@ -9,6 +9,12 @@ Features use transactions on or before each cutoff. The target covers the follow
 ## Uncertainty across origins
 Metrics are reported by temporal origin. The pipeline also reports the mean, standard deviation and 95% Student-t interval across usable origins. Origins, rather than customer rows, are treated as the sampling units. Since adjacent origins can share customers and the number of origins is limited, intervals are descriptive and not formal independent-sample guarantees.
 
+## Baselines and probability calibration
+
+Each probability-producing classifier is compared on the same matured temporal fold with a constant prior-probability classifier fitted on training-fold prevalence. Brier skill is calculated as 1 - model Brier / baseline Brier; the baseline Brier is computed on the test fold using training-fold prevalence as the constant prediction. Positive skill means the model improves on this reference. Average-precision lift is AP divided by test-fold prevalence.
+
+Expected calibration error (ECE) is the test-row-weighted absolute gap between mean predicted probability and observed event rate across ten fixed-width probability bins. Reliability-bin counts, average predictions and observed rates are saved per fold. The recency-only benchmark is a ranking heuristic, not a probability model, so Brier and ECE are not calculated for it. Probability models are not class-weighted in the benchmark configuration because class weighting can distort raw probability interpretation.
+
 ## Conformal prediction
 Split (inductive) conformal prediction supplies finite-sample, distribution-free marginal coverage guarantees for prediction *sets*.
 
@@ -41,7 +47,9 @@ BG/NBD calibration summaries are constructed explicitly from unique customer pur
 Operational churn is defined as no purchase for 90 days. Kaplan-Meier time-to-event estimates use right-censoring at the dataset end. The threshold is a modelling choice, not a universal churn definition.
 
 ## Model evaluation
-Use rolling temporal origins and compare simple and boosted models on identical matured folds. Report average precision, ROC-AUC and Brier score. Conformal prediction sets and coverage diagnostics accompany the logistic and histogram-gradient-boosting benchmarks. SHAP is an attribution method, not causal evidence.
+Use rolling temporal origins and compare simple and boosted models on identical matured folds. Report average precision, ROC-AUC, Brier score, Brier skill versus training-fold prevalence, ECE and AP lift over test prevalence. Decision-focused validation additionally reports paired fold comparisons, segment/country diagnostics and intervention-capacity sensitivity; its model-selection gate is review-only and does not automatically promote a model. Conformal prediction sets and coverage diagnostics accompany the logistic and histogram-gradient-boosting benchmarks. SHAP is an attribution method, not causal evidence.
+
+The pipeline generates reports/RESULTS.md from the current run's metrics. Historical notebook outputs are not reused as current-release metrics.
 
 ## Cohorts and monitoring
 Retention is the share of a cohort purchasing in each calendar month. Feature drift uses population stability index (PSI) as a screening statistic, not an automatic retraining trigger. Recency drift includes reference/current medians, means and 90th percentiles plus a business interpretation. A high PSI can reflect seasonality, customer-mix changes, campaign cadence or product availability; validate with performance metrics and country/segment slices before intervention.

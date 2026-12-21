@@ -57,16 +57,38 @@ def _top_capacity(y: np.ndarray, p: np.ndarray) -> dict:
     return result
 
 
-def _score(y: np.ndarray, p: np.ndarray) -> dict:
-    ece, curve = _ece(y, p)
-    return {
-        "average_precision": float(average_precision_score(y, p)),
+def _score(
+    y: np.ndarray,
+    p: np.ndarray,
+    reference_prevalence: float | None = None,
+    probability_model: bool = True,
+) -> dict:
+    prevalence = float(y.mean())
+    reference = prevalence if reference_prevalence is None else float(reference_prevalence)
+    brier = float(brier_score_loss(y, p))
+    baseline_brier = float(brier_score_loss(y, np.full(len(y), reference)))
+    ap = float(average_precision_score(y, p))
+    result = {
+        "average_precision": ap,
         "roc_auc": float(roc_auc_score(y, p)) if np.unique(y).size > 1 else None,
-        "brier_score": float(brier_score_loss(y, p)),
-        "ece_10_equal_width_bins": ece,
-        "calibration_curve": curve,
+        "test_prevalence": prevalence,
+        "average_precision_lift_vs_prevalence": ap / prevalence if prevalence > 0 else None,
         "intervention_capacity": _top_capacity(y, p),
     }
+    if probability_model:
+        ece, curve = _ece(y, p)
+        result.update({
+            "brier_score": brier,
+            "brier_prevalence_baseline": baseline_brier,
+            "brier_reference_prevalence": reference,
+            "brier_skill_vs_prevalence": 1.0 - brier / baseline_brier if baseline_brier > 0 else None,
+            "ece_10_equal_width_bins": ece,
+            "calibration_curve": curve,
+            "calibration_status": "probability_model",
+        })
+    else:
+        result["calibration_status"] = "ranking_heuristic_not_a_probability_model"
+    return result
 
 
 def _interval(values: list[float]) -> dict:
@@ -92,7 +114,7 @@ def _model_factories() -> dict:
     models = {
         "logistic_regression": lambda: make_pipeline(
             SimpleImputer(strategy="median"), StandardScaler(),
-            LogisticRegression(max_iter=2000, class_weight="balanced", random_state=42)),
+            LogisticRegression(max_iter=2000, random_state=42)),
         "hist_gradient_boosting": lambda: make_pipeline(
             SimpleImputer(strategy="median"),
             HistGradientBoostingClassifier(max_iter=150, learning_rate=.06, l2_regularization=2,
@@ -103,7 +125,7 @@ def _model_factories() -> dict:
         models["lightgbm"] = lambda: make_pipeline(
             SimpleImputer(strategy="median"), LGBMClassifier(
                 n_estimators=250, learning_rate=.04, num_leaves=15, reg_lambda=2,
-                class_weight="balanced", verbosity=-1, random_state=42))
+                subsample=.85, subsample_freq=1, verbosity=-1, random_state=42))
     except Exception:
         pass
     try:
@@ -158,7 +180,9 @@ def build_model_validation_report(snapshot: pd.DataFrame, output_dir: Path) -> d
             except Exception as exc:
                 model_errors[name] = f"{type(exc).__name__}: {exc}"
 
-        fold_metrics = {name: _score(y_test, prob) for name, prob in predictions.items()}
+        fold_metrics = {name: _score(y_test, prob, float(y_train.mean()),
+                                      probability_model=(name != "recency_baseline"))
+                        for name, prob in predictions.items()}
         # Paired differences compare every available model against every other
         # model/baseline on the exact same test customers in this temporal fold.
         available_names = sorted(fold_metrics)
@@ -167,8 +191,8 @@ def build_model_validation_report(snapshot: pd.DataFrame, output_dir: Path) -> d
                 if name == comparator:
                     continue
                 for metric_name in ("average_precision", "roc_auc", "brier_score"):
-                    left = fold_metrics[name][metric_name]
-                    right = fold_metrics[comparator][metric_name]
+                    left = fold_metrics[name].get(metric_name)
+                    right = fold_metrics[comparator].get(metric_name)
                     if left is None or right is None:
                         continue
                     key = f"{comparator}:{metric_name}"
@@ -192,7 +216,8 @@ def build_model_validation_report(snapshot: pd.DataFrame, output_dir: Path) -> d
                                          "n": int(mask.sum()), "prevalence": float(y_test[mask].mean()),
                                          "average_precision": float(average_precision_score(y_test[mask], prob[mask])),
                                          "roc_auc": float(roc_auc_score(y_test[mask], prob[mask])),
-                                         "brier_score": float(brier_score_loss(y_test[mask], prob[mask]))})
+                                         "brier_score": (float(brier_score_loss(y_test[mask], prob[mask]))
+                                                         if model_name != "recency_baseline" else None)})
         folds.append({"cutoff": str(cutoff), "train_rows": len(train), "test_rows": len(test),
                       "test_prevalence": float(y_test.mean()), "metrics": fold_metrics,
                       "model_errors": model_errors})
@@ -204,7 +229,8 @@ def build_model_validation_report(snapshot: pd.DataFrame, output_dir: Path) -> d
     summary = {}
     for name in names:
         summary[name] = {}
-        for metric in ("average_precision", "roc_auc", "brier_score", "ece_10_equal_width_bins"):
+        for metric in ("average_precision", "roc_auc", "brier_score", "brier_skill_vs_prevalence",
+                       "average_precision_lift_vs_prevalence", "ece_10_equal_width_bins"):
             vals = [fold["metrics"][name][metric] for fold in valid if name in fold["metrics"]]
             if vals:
                 summary[name][metric] = {"mean": float(np.mean(vals)),

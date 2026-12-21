@@ -75,3 +75,43 @@ def test_bgnbd_calibration_summary_enforces_recency_within_observation_time():
     assert (summary["T"] > 0).all()
     assert (summary["recency"] <= summary["T"]).all()
 
+
+def test_probability_diagnostics_uses_training_prevalence_reference():
+    from retailgrowth.analytics.advanced import _probability_diagnostics
+
+    y = [0, 0, 1, 1, 1, 0]
+    probabilities = [0.1, 0.2, 0.8, 0.7, 0.6, 0.3]
+    result = _probability_diagnostics(y, probabilities, reference_prevalence=0.4)
+    assert result["brier_score"] < result["brier_prevalence_baseline"]
+    assert result["brier_skill_vs_prevalence"] > 0
+    assert result["brier_reference_prevalence"] == 0.4
+    assert result["expected_calibration_error"] >= 0
+    assert result["average_precision_lift_vs_prevalence"] > 1
+    assert result["calibration_bins"]
+
+
+def test_probability_diagnostics_rejects_misaligned_inputs():
+    import pytest
+    from retailgrowth.analytics.advanced import _probability_diagnostics
+
+    with pytest.raises(ValueError):
+        _probability_diagnostics([0, 1], [0.2], reference_prevalence=0.5)
+
+
+def test_rolling_backtest_includes_baselines_and_keeps_conformal_outputs(tmp_path):
+    rows = []
+    for cutoff in ["2020-01-01", "2020-05-01", "2020-09-01"]:
+        for i in range(60):
+            rows.append({
+                "Customer ID": i, "cutoff_date": pd.Timestamp(cutoff),
+                "horizon_end": pd.Timestamp(cutoff) + pd.Timedelta(days=90),
+                "recency_days": i, "frequency_invoices": i + 1,
+                "monetary_percentile_country": i / 60,
+                "repeat_purchase_90d": i % 2, "future_revenue": i * 3,
+            })
+    report = rolling_backtest(pd.DataFrame(rows), tmp_path)
+    first = report["folds"][0]
+    assert "prevalence_dummy" in first["models"]
+    assert "brier_skill_vs_prevalence" in first["models"]["prevalence_dummy"]
+    assert "conformal" in first
+    assert "conformal_prediction" in report

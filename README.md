@@ -74,11 +74,11 @@ Raw monetary values and customer IDs are excluded from classifier inputs; within
 
 Six 90-day-spaced snapshots yield up to five test origins. A training row is admitted only after its full 90-day outcome horizon has matured.
 
-**Point metrics:** Average Precision, ROC-AUC, Brier score.
+**Models:** Logistic Regression, HistGradientBoosting, LightGBM and XGBoost, evaluated against a training-fold prevalence probability baseline. A recency-only ranking heuristic is reported separately and is not treated as a calibrated probability.
 
-**Uncertainty:** mean / SD / 95% Student-t interval across origins (descriptive; origins are dependent).
+**Metrics:** Average Precision, ROC-AUC, Brier score, Brier skill versus training-fold prevalence, expected calibration error (ECE), ten-bin reliability diagnostics and average-precision lift over test-fold prevalence.
 
-**Models:** Logistic Regression, HistGradientBoosting, LightGBM, XGBoost.
+**Uncertainty:** mean / SD / descriptive 95% Student-t interval across temporal origins (origins may be dependent).
 
 ## 7. Conformal prediction intervals (sets)
 
@@ -107,6 +107,12 @@ Coverage is **marginal** and relies on approximate exchangeability between calib
 Outputs: `reports/conformal_prediction.json` and the `conformal` block inside `reports/rolling_backtest.json`.
 
 See [docs/METHODOLOGY.md](docs/METHODOLOGY.md) for assumptions and limitations.
+
+## 7A. Calibration and probability quality
+
+Brier skill is calculated as `1 − model Brier / prevalence-baseline Brier`, where the reference prediction is the positive-class prevalence in that fold's training data. Positive values outperform the constant prevalence predictor. Average-precision lift uses the held-out fold's prevalence as its no-skill reference. ECE is the row-weighted absolute calibration gap across ten fixed-width probability bins. Recency-only scores are ranking signals and are excluded from probability calibration metrics.
+
+The pipeline generates `reports/RESULTS.md` from current outputs. Historical notebook results are not relabelled as v0.2.0 metrics; rerun the pipeline to generate release-specific results.
 
 ## 8. CLV, survival, cohorts & monitoring
 
