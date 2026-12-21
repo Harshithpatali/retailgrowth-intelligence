@@ -231,7 +231,9 @@ def build_model_validation_report(snapshot: pd.DataFrame, output_dir: Path) -> d
         summary[name] = {}
         for metric in ("average_precision", "roc_auc", "brier_score", "brier_skill_vs_prevalence",
                        "average_precision_lift_vs_prevalence", "ece_10_equal_width_bins"):
-            vals = [fold["metrics"][name][metric] for fold in valid if name in fold["metrics"]]
+            vals = [fold["metrics"][name][metric] for fold in valid
+                    if name in fold["metrics"] and metric in fold["metrics"][name]
+                    and fold["metrics"][name][metric] is not None]
             if vals:
                 summary[name][metric] = {"mean": float(np.mean(vals)),
                     "std": float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0,
