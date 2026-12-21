@@ -454,7 +454,14 @@ def monitoring(transactions: pd.DataFrame, snapshot: pd.DataFrame, output_dir: P
                 quantiles = np.linspace(0, 1, bins + 1)
                 edges = np.unique(np.quantile(a, quantiles))
                 if len(edges) < 3:
-                    return 0.0
+                    combined = np.concatenate([a.to_numpy(dtype=float), b.to_numpy(dtype=float)])
+                    if np.nanmin(combined) == np.nanmax(combined):
+                        return 0.0
+                    edges = np.unique(np.quantile(combined, quantiles))
+                if len(edges) < 3:
+                    edges = np.linspace(float(min(a.min(), b.min())), float(max(a.max(), b.max())), bins + 1)
+                # Infinite outer edges retain population that moves outside the reference range.
+                edges[0], edges[-1] = -np.inf, np.inf
                 a_counts = np.histogram(a, bins=edges)[0] + 1e-6
                 b_counts = np.histogram(b, bins=edges)[0] + 1e-6
                 a_pct, b_pct = a_counts / a_counts.sum(), b_counts / b_counts.sum()

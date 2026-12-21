@@ -115,3 +115,19 @@ def test_rolling_backtest_includes_baselines_and_keeps_conformal_outputs(tmp_pat
     assert "brier_skill_vs_prevalence" in first["models"]["prevalence_dummy"]
     assert "conformal" in first
     assert "conformal_prediction" in report
+
+def test_monitoring_detects_shift_from_constant_reference_feature(tmp_path):
+    early = pd.DataFrame({
+        "cutoff_date": [pd.Timestamp("2020-01-01")] * 60,
+        "recency_days": [5] * 60,
+        "frequency_invoices": [2] * 60,
+        "monetary_percentile_country": [0.5] * 60,
+        "unique_products": [2] * 60,
+    })
+    late = early.copy()
+    late["cutoff_date"] = pd.Timestamp("2020-04-30")
+    late["recency_days"] = 300
+    snapshot = pd.concat([early, late], ignore_index=True)
+    tx = pd.DataFrame({"Customer ID": [1, 2], "Quantity": [1, 1], "Price": [1.0, 1.0]})
+    report = monitoring(tx, snapshot, tmp_path)
+    assert report["feature_drift"]["recency_days"]["psi"] >= 0.25
