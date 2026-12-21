@@ -1,4 +1,4 @@
-"""Advanced CLV, churn/survival, cohort and monitoring analyses."""
+"""Advanced CLV, churn/survival, cohort, monitoring and conformal analyses."""
 from __future__ import annotations
 import json
 import warnings
@@ -13,9 +13,10 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.inspection import permutation_importance
+from retailgrowth.features.customer import MODEL_FEATURE_EXCLUSIONS
+from retailgrowth.analytics.conformal import split_conformal_binary, summarise_conformal_folds
 
-EXCLUDED = {"repeat_purchase_90d", "future_revenue", "future_invoices",
-            "cutoff_date", "horizon_end", "Customer ID", "monetary_revenue", "avg_order_value"}
+EXCLUDED = MODEL_FEATURE_EXCLUSIONS
 
 def _json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -50,8 +51,12 @@ def _metric_uncertainty(folds: list[dict], section: str = "models") -> dict:
             }
     return summary
 
-def rolling_backtest(snapshot: pd.DataFrame, output_dir: Path) -> dict:
-    """Use only matured training labels at each test cutoff; one independent report per origin."""
+def rolling_backtest(snapshot: pd.DataFrame, output_dir: Path, alpha: float = 0.10) -> dict:
+    """Use only matured training labels at each test cutoff; one independent report per origin.
+
+    Also runs split conformal prediction (prediction sets) for each classifier
+    so that finite-sample coverage diagnostics accompany the point metrics.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     data = snapshot.copy()
     data["cutoff_date"] = pd.to_datetime(data["cutoff_date"])
@@ -74,7 +79,8 @@ def rolling_backtest(snapshot: pd.DataFrame, output_dir: Path) -> dict:
             HistGradientBoostingClassifier(max_iter=150, learning_rate=.06, l2_regularization=2,
                                             random_state=42))}
         result = {"test_cutoff": str(cutoff), "train_rows": len(train), "test_rows": len(test),
-                  "features": features, "models": {}}
+                  "features": features, "models": {}, "conformal": {}}
+        time_order = train["cutoff_date"] if "cutoff_date" in train.columns else None
         for name, model in models.items():
             model.fit(Xtr, ytr)
             p = model.predict_proba(Xte)[:, 1]
@@ -82,16 +88,59 @@ def rolling_backtest(snapshot: pd.DataFrame, output_dir: Path) -> dict:
                 "roc_auc": float(roc_auc_score(yte, p)) if yte.nunique() > 1 else None,
                 "brier_score": float(brier_score_loss(yte, p)),
                 "prevalence": float(yte.mean())}
+            # Split conformal prediction sets (same estimator family, fresh fit inside).
+            try:
+                conf = split_conformal_binary(
+                    model, Xtr, ytr, Xte, yte,
+                    alpha=alpha,
+                    calibration_size=0.30,
+                    time_order=time_order,
+                    random_state=42,
+                )
+                result["conformal"][name] = conf
+            except Exception as exc:
+                result["conformal"][name] = {
+                    "status": "unavailable",
+                    "reason": f"{type(exc).__name__}: {exc}",
+                }
         reports.append(result)
+
     valid_folds = [r for r in reports if r.get("models")]
-    summary = {"method": "rolling-origin; training rows admitted only when their full 90-day label horizon matured by test cutoff",
-               "feature_exclusions": sorted(EXCLUDED), "folds": reports,
-               "uncertainty_across_origins": _metric_uncertainty(valid_folds),
-               "uncertainty_method": "95% Student-t interval for mean metrics across temporal origins; origins are the sampling units.",
-               "limitations": ["Customers may recur across origins as in a real repeat-customer deployment.",
-                 "Temporal origins are dependent and few; intervals are descriptive, not formal independent-sample guarantees.",
-                 "Monetary features are source units and not currency-normalised."]}
+    conformal_summary = {}
+    for model_name in ("logistic_regression", "hist_gradient_boosting"):
+        # Re-shape folds so summarise_conformal_folds can find the per-model block
+        shaped = []
+        for fold in valid_folds:
+            block = (fold.get("conformal") or {}).get(model_name)
+            if block:
+                shaped.append({"conformal": block})
+        conformal_summary[model_name] = summarise_conformal_folds(shaped, model_key="conformal")
+
+    summary = {
+        "method": "rolling-origin; training rows admitted only when their full 90-day label horizon matured by test cutoff",
+        "feature_exclusions": sorted(EXCLUDED),
+        "folds": reports,
+        "uncertainty_across_origins": _metric_uncertainty(valid_folds),
+        "uncertainty_method": "95% Student-t interval for mean metrics across temporal origins; origins are the sampling units.",
+        "conformal_prediction": {
+            "alpha": alpha,
+            "nominal_coverage": 1.0 - alpha,
+            "by_model": conformal_summary,
+            "method": (
+                "Split (inductive) conformal prediction. Nonconformity score = 1 - p̂(y). "
+                "Finite-sample quantile correction. Temporal calibration split inside each "
+                "matured training window when both classes remain present."
+            ),
+        },
+        "limitations": [
+            "Customers may recur across origins as in a real repeat-customer deployment.",
+            "Temporal origins are dependent and few; intervals are descriptive, not formal independent-sample guarantees.",
+            "Monetary features are source units and not currency-normalised.",
+            "Conformal coverage is marginal and relies on approximate exchangeability between calibration and test points; strong temporal shift can degrade realised coverage.",
+        ],
+    }
     _json(output_dir / "rolling_backtest.json", summary)
+    _json(output_dir / "conformal_prediction.json", summary["conformal_prediction"])
     return summary
 
 def _bgnbd_calibration_summary(calibration: pd.DataFrame, calibration_end: pd.Timestamp) -> pd.DataFrame:
@@ -254,6 +303,7 @@ def clv_analysis(transactions: pd.DataFrame, output_dir: Path) -> dict:
                        "reason": f"{type(exc).__name__}: {exc}"})
     _json(output_dir / "clv_diagnostics.json", result)
     return result
+
 def churn_survival(transactions: pd.DataFrame, snapshot: pd.DataFrame, output_dir: Path) -> dict:
     output_dir.mkdir(parents=True, exist_ok=True)
     result = {"churn_definition": "customer has no observed purchase for 90 days before the dataset end",
@@ -312,54 +362,92 @@ def cohort_analysis(transactions: pd.DataFrame, output_dir: Path) -> dict:
     counts.to_csv(output_dir / "cohort_retention_long.csv", index=False)
     # A transparent naive benchmark: average historical retention by cohort age.
     forecast = counts.groupby("cohort_age_month").retention.agg(["mean","std","count"]).reset_index()
-    forecast.to_csv(output_dir / "retention_age_profile_baseline.csv", index=False)
-    return {"cohorts": int(len(pivot)), "customers": int(first.size),
-            "retention_definition": "share of cohort purchasing in each calendar month",
-            "forecast": "historical mean retention by cohort age; descriptive baseline, not a validated future forecast"}
+    forecast.to_csv(output_dir / "cohort_retention_by_age_baseline.csv", index=False)
+    result = {
+        "cohorts": int(sizes.shape[0]),
+        "max_cohort_age_months": int(counts["cohort_age_month"].max()) if not counts.empty else 0,
+        "method": "monthly cohort retention; baseline = average historical retention by cohort age",
+    }
+    return result
 
 def monitoring(transactions: pd.DataFrame, snapshot: pd.DataFrame, output_dir: Path) -> dict:
+    """Data-quality rates, feature PSI and recency drift diagnostics."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    report = {"data_quality": {"rows": int(len(transactions)),
-        "missing_customer_id_rate": float(transactions["Customer ID"].isna().mean()),
-        "duplicate_rate": float(transactions.duplicated().mean()),
-        "nonpositive_quantity_rate": float((transactions.Quantity <= 0).mean()),
-        "nonpositive_price_rate": float((transactions.Price <= 0).mean())},
-        "feature_drift": {}, "performance_tracking": "Compare metrics and uncertainty intervals across temporal origins."}
-    cutoffs = sorted(pd.to_datetime(snapshot.cutoff_date).unique())
-    if len(cutoffs) >= 2:
-        a = snapshot.loc[pd.to_datetime(snapshot.cutoff_date)==cutoffs[0]]
-        b = snapshot.loc[pd.to_datetime(snapshot.cutoff_date)==cutoffs[-1]]
-        for col in ["recency_days","frequency_invoices","monetary_percentile_country","unique_products"]:
-            x, y = a[col].dropna(), b[col].dropna()
-            if len(x) and len(y):
-                bins = np.unique(np.quantile(x, np.linspace(0,1,11)))
-                if len(bins) > 2:
-                    bins[0], bins[-1] = -np.inf, np.inf
-                    p = np.histogram(x, bins=bins)[0] / len(x)
-                    q = np.histogram(y, bins=bins)[0] / len(y)
-                    p, q = np.clip(p, 1e-4, None), np.clip(q, 1e-4, None)
-                    psi = float(np.sum((q-p)*np.log(q/p)))
-                    report["feature_drift"][col] = {
-                        "psi": psi,
-                        "screening_band": "high" if psi >= .25 else "moderate" if psi >= .10 else "low"}
-                    if col == "recency_days":
-                        report["feature_drift"][col].update({
-                            "reference_median_days": float(x.median()),
-                            "current_median_days": float(y.median()),
-                            "reference_p90_days": float(x.quantile(.90)),
-                            "current_p90_days": float(y.quantile(.90)),
-                            "reference_mean_days": float(x.mean()),
-                            "current_mean_days": float(y.mean()),
-                            "interpretation": ("High shift: customers' time since last purchase has changed materially. "
-                                "Investigate seasonality, customer mix, country/segment composition and acquisition/retention changes."
-                                if psi >= .25 else "No high recency shift under the chosen PSI screening thresholds.")})
-    report["recency_drift_guidance"] = {
-        "thresholds": {"low": "PSI < 0.10", "moderate": "0.10 <= PSI < 0.25", "high": "PSI >= 0.25"},
-        "business_implications": [
-            "Higher recency means customers have gone longer since their last observed purchase and may indicate weaker near-term engagement.",
-            "Potential drivers include seasonality, changes in customer mix, campaign cadence, product availability or service changes.",
-            "PSI is a feature-distribution alert, not proof of churn or model-performance decay.",
-            "Validate against repeat-purchase average precision and Brier score by origin; inspect country and segment slices before acting."
-        ]}
+    report: dict = {"data_quality": {}, "feature_drift": {}, "recency_drift_guidance": {}}
+    try:
+        clean = transactions.copy()
+        report["data_quality"] = {
+            "rows": int(len(clean)),
+            "missing_customer_id_rate": float(clean["Customer ID"].isna().mean()) if "Customer ID" in clean else None,
+            "duplicate_rate": float(clean.duplicated().mean()) if len(clean) else 0.0,
+            "nonpositive_quantity_rate": float((clean["Quantity"] <= 0).mean()) if "Quantity" in clean else None,
+        }
+    except Exception as exc:
+        report["data_quality"] = {"status": "unavailable", "reason": str(exc)}
+
+    try:
+        snap = snapshot.copy()
+        snap["cutoff_date"] = pd.to_datetime(snap["cutoff_date"])
+        cutoffs = sorted(snap["cutoff_date"].unique())
+        if len(cutoffs) < 2:
+            report["feature_drift"] = {"status": "insufficient_cutoffs"}
+        else:
+            ref = snap.loc[snap["cutoff_date"] == cutoffs[0]]
+            cur = snap.loc[snap["cutoff_date"] == cutoffs[-1]]
+            drift_features = [c for c in ("recency_days", "frequency_invoices",
+                                          "monetary_percentile_country", "unique_products")
+                              if c in snap.columns]
+
+            def _psi(a: pd.Series, b: pd.Series, bins: int = 10) -> float:
+                a = a.replace([np.inf, -np.inf], np.nan).dropna()
+                b = b.replace([np.inf, -np.inf], np.nan).dropna()
+                if len(a) < 20 or len(b) < 20:
+                    return float("nan")
+                quantiles = np.linspace(0, 1, bins + 1)
+                edges = np.unique(np.quantile(a, quantiles))
+                if len(edges) < 3:
+                    return 0.0
+                a_counts = np.histogram(a, bins=edges)[0] + 1e-6
+                b_counts = np.histogram(b, bins=edges)[0] + 1e-6
+                a_pct, b_pct = a_counts / a_counts.sum(), b_counts / b_counts.sum()
+                return float(np.sum((b_pct - a_pct) * np.log(b_pct / a_pct)))
+
+            for feat in drift_features:
+                psi = _psi(ref[feat], cur[feat])
+                band = "stable" if psi < 0.1 else ("moderate" if psi < 0.25 else "high")
+                entry = {
+                    "psi": psi,
+                    "screening_band": band,
+                    "reference_median_days": float(ref[feat].median()) if feat == "recency_days" else float(ref[feat].median()),
+                    "current_median_days": float(cur[feat].median()) if feat == "recency_days" else float(cur[feat].median()),
+                }
+                if feat == "recency_days":
+                    entry["reference_mean_days"] = float(ref[feat].mean())
+                    entry["current_mean_days"] = float(cur[feat].mean())
+                    entry["reference_p90_days"] = float(ref[feat].quantile(0.9))
+                    entry["current_p90_days"] = float(cur[feat].quantile(0.9))
+                    if psi >= 0.25 and cur[feat].median() > ref[feat].median():
+                        entry["interpretation"] = (
+                            "High recency PSI with an upward median shift. Possible drivers include "
+                            "seasonality, customer-mix change, quieter campaign cadence or product "
+                            "availability. Treat as a screening alert, not proof of model decay."
+                        )
+                    else:
+                        entry["interpretation"] = "Inspect country and segment slices together with predictive metrics."
+                else:
+                    entry["interpretation"] = "PSI screening statistic only; validate with performance metrics."
+                report["feature_drift"][feat] = entry
+
+            report["recency_drift_guidance"] = {
+                "business_implications": [
+                    "A high recency PSI can reflect seasonality rather than true concept drift.",
+                    "Compare predictive metrics (AP, Brier) on the latest origin before acting.",
+                    "Slice by country and segment; global PSI can mask local stability.",
+                    "PSI is a screening tool, not an automatic retraining trigger.",
+                ]
+            }
+    except Exception as exc:
+        report["feature_drift"] = {"status": "unavailable", "reason": str(exc)}
+
     _json(output_dir / "monitoring_report.json", report)
     return report
